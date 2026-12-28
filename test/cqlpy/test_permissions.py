@@ -599,6 +599,42 @@ def test_non_superuser_with_modify_all_keyspaces_permissions_cannot_modify_syste
                 # (note that `cql` is a session for the already authenticated "cassandra" superuser)
                 cql.execute(f"UPDATE {roles_table} SET is_superuser = True WHERE role = '{username}'")
 
+# A non-superuser with DROP on all roles must not be able to drop a superuser
+# role whose granted roles cannot be resolved, here because of a grant to a role
+# that no longer exists. Such a broken grant graph does not arise through the
+# API, but can survive migration of inconsistent auth data. Reproduces
+# SCYLLADB-7832.
+def test_drop_superuser_with_dangling_grant_is_refused(cql, scylla_only):
+    roles_table = get_roles_table(cql)
+    ghost = unique_name()
+    with new_user(cql) as attacker:
+        grant(cql, 'DROP', 'ALL ROLES', attacker)
+        with new_session(cql, attacker) as attacker_session:
+            # Prove the DROP grant is effective, so that a later refusal is the
+            # superuser check and not a grant that has not taken effect yet.
+            throwaway = unique_name()
+            cql.execute(f'CREATE ROLE {throwaway}')
+            eventually_authorized(lambda: attacker_session.execute(f'DROP ROLE {throwaway}'))
+
+            victim = unique_name()
+            try:
+                cql.execute(f'CREATE ROLE {victim} WITH SUPERUSER = true AND LOGIN = false')
+                assert list(cql.execute(f"SELECT is_superuser FROM {roles_table} WHERE role = '{victim}'"))[0].is_superuser
+                # Break victim's grant graph, then force the auth cache to reload
+                # it with a group0 role operation.
+                cql.execute(f"UPDATE {roles_table} SET member_of = member_of + {{'{ghost}'}} WHERE role = '{victim}'")
+                cql.execute(f'ALTER ROLE {victim} WITH LOGIN = true')
+
+                with pytest.raises(Unauthorized, match='superuser'):
+                    attacker_session.execute(f'DROP ROLE {victim}')
+                assert list(cql.execute(f"SELECT role FROM {roles_table} WHERE role = '{victim}'"))
+
+                # A superuser can still drop it, to clean up the broken data.
+                cql.execute(f'DROP ROLE {victim}')
+                assert not list(cql.execute(f"SELECT role FROM {roles_table} WHERE role = '{victim}'"))
+            finally:
+                cql.execute(f"DELETE FROM {roles_table} WHERE role = '{victim}'")
+
 # Test that permissions on a table are not granted to a user as a creator if the table already exists when the user
 # tries to create it. Reproduces GHSA-ww5v-p45p-3vhq
 def test_create_on_existing_table(cql):
