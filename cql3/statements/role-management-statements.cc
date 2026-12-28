@@ -385,14 +385,19 @@ future<> drop_role_statement::check_access(query_processor& qp, const service::c
 
         const bool user_is_superuser = state.has_superuser().get();
 
-        const bool role_has_superuser = [this, &as] {
+        const std::optional<bool> resolved_superuser = [this, &as] () -> std::optional<bool> {
             try {
                 return as.has_superuser(_role).get();
             } catch (const auth::nonexistant_role&) {
-                // Handled as part of `execute`.
-                return false;
+                return std::nullopt;
             }
         }();
+
+        // A missing _role is reported by execute(); if it exists, a missing
+        // granted role leaves its superuser status unknown, so fail closed.
+        const bool role_has_superuser = resolved_superuser
+                ? *resolved_superuser
+                : as.underlying_role_manager().exists(_role).get();
 
         if (role_has_superuser && !user_is_superuser) {
             throw exceptions::unauthorized_exception("Only superusers can drop a superuser role.");
